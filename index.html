@@ -47,6 +47,7 @@
     .ctrl-btn:hover { background: #334155; }
     .ctrl-btn.primary { background: #0284c7; border-color: #0284c7; color: #fff; }
     .ctrl-btn.primary:hover { background: #0369a1; }
+    .ctrl-btn.active-tab { background: #059669; border-color: #10b981; color: #fff; }
 
     .alert-banner {
       display: none; background: rgba(239, 68, 68, 0.18); border: 1px solid #ef4444;
@@ -134,7 +135,7 @@
     }
     .chart-wrap { position: relative; height: 280px; width: 100%; }
 
-    .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--card-border); border-radius: 8px; }
+    .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--card-border); border-radius: 8px; margin-top: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.82rem; text-align: center; }
     thead th {
       position: sticky; top: 0; background: #0f172a; color: #38bdf8;
@@ -196,11 +197,13 @@
       </div>
     </div>
 
-    <!-- ส่วนตารางข้อมูลย้อนหลังจาก Google Sheet -->
+    <!-- ส่วนกราฟและตารางข้อมูลย้อนหลังจาก Google Sheet -->
     <div class="history-card">
       <div class="section-head">
         <h2>📋 ข้อมูลย้อนหลังจาก Google Sheet (Node3_Noise)</h2>
         <div class="history-controls">
+          <button id="btnLine" class="ctrl-btn active-tab" onclick="setHistoryChartType('line')">📈 กราฟเส้น</button>
+          <button id="btnBar" class="ctrl-btn" onclick="setHistoryChartType('bar')">📊 กราฟแท่ง</button>
           <select id="historyLimit" onchange="loadHistory()">
             <option value="20">20 แถวล่าสุด</option>
             <option value="50">50 แถวล่าสุด</option>
@@ -210,6 +213,11 @@
           <button class="ctrl-btn" onclick="exportHistoryCSV()">📥 Export CSV</button>
         </div>
       </div>
+
+      <div class="chart-wrap">
+        <canvas id="historyChart"></canvas>
+      </div>
+
       <div class="table-wrap" id="historyWrap">
         <div class="history-msg">กำลังโหลดข้อมูลย้อนหลัง...</div>
       </div>
@@ -247,6 +255,8 @@
     let audioCtx = null;
     let bannerDismissed = false;
     let lastHistoryData = { headers: [], rows: [] };
+    let historyChartType = 'line';
+    let historyChart = null;
 
     const grid = document.getElementById('sensorGrid');
     SENSORS.forEach(s => {
@@ -270,7 +280,7 @@
       grid.appendChild(card);
     });
 
-    // ---------------- กราฟ Chart.js ----------------
+    // ---------------- กราฟ Real-time Chart.js ----------------
     const MAX_POINTS = 30;
     const ctx = document.getElementById('noiseChart').getContext('2d');
     const noiseChart = new Chart(ctx, {
@@ -506,7 +516,72 @@
       document.getElementById(`cur_${offKey}`).textContent = val.toFixed(1);
     }
 
-    // ---------------- ดึงข้อมูลย้อนหลังจาก Google Sheet ----------------
+    // ---------------- กราฟและตารางข้อมูลย้อนหลังจาก Google Sheet ----------------
+    function setHistoryChartType(type) {
+      historyChartType = type;
+      document.getElementById('btnLine').classList.toggle('active-tab', type === 'line');
+      document.getElementById('btnBar').classList.toggle('active-tab', type === 'bar');
+      renderHistoryChart();
+    }
+
+    function renderHistoryChart() {
+      const { headers, rows } = lastHistoryData;
+      if (!headers.length || !rows.length) return;
+
+      // เรียงจากเก่า -> ใหม่ สำหรับแกนเวลาในกราฟ
+      const chronological = [...rows].reverse();
+      const timeIdx = headers.findIndex(h => /time|date|stamp|เวลา/i.test(String(h)));
+      const labelIdx = timeIdx >= 0 ? timeIdx : 0;
+
+      const labels = chronological.map(row => {
+        const raw = row[labelIdx];
+        if (typeof raw === 'string' && raw.includes('T') && raw.endsWith('Z')) {
+          const d = new Date(raw);
+          if (!isNaN(d.getTime())) {
+            return d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false });
+          }
+        }
+        return String(raw ?? '');
+      });
+
+      const datasets = SENSORS.map(s => {
+        const colIdx = headers.findIndex(h => String(h).trim().toLowerCase() === s.key.toLowerCase());
+        const dataPoints = colIdx >= 0
+          ? chronological.map(r => {
+              const v = parseFloat(r[colIdx]);
+              return (!isNaN(v) && v > 0) ? v : null;
+            })
+          : [];
+        return {
+          label: s.label,
+          data: dataPoints,
+          borderColor: s.color,
+          backgroundColor: historyChartType === 'bar' ? s.color + 'AA' : s.color + '22',
+          borderWidth: historyChartType === 'bar' ? 1 : 2,
+          tension: 0.3,
+          pointRadius: 2
+        };
+      }).filter(ds => ds.data.some(v => v !== null));
+
+      if (historyChart) historyChart.destroy();
+      const hCtx = document.getElementById('historyChart').getContext('2d');
+      historyChart = new Chart(hCtx, {
+        type: historyChartType,
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: { ticks: { color: '#94a3b8', maxRotation: 45 }, grid: { color: '#1e293b' } },
+            y: { suggestedMin: 40, suggestedMax: 95, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+          },
+          plugins: {
+            legend: { labels: { color: '#e2e8f0' } }
+          }
+        }
+      });
+    }
+
     function formatCellValue(val, headerName) {
       if (val === null || val === undefined || val === '') return { text: '-', cls: 'td-err' };
       const str = String(val);
@@ -535,6 +610,8 @@
           return;
         }
         lastHistoryData = { headers: json.headers || [], rows: json.rows };
+        renderHistoryChart();
+
         let html = '<table><thead><tr>';
         lastHistoryData.headers.forEach(h => { html += `<th>${h}</th>`; });
         html += '</tr></thead><tbody>';
