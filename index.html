@@ -1,23 +1,682 @@
-if (action === "getPins") {
-    return ContentService.createTextOutput(JSON.stringify(getLatestPins(ss)))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SCG Cement - NODE 3 Noise Monitor (n1-n5)</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }
+    body { background: var(--bg); color: var(--text); padding: 16px; min-height: 100vh; }
+    .container { max-width: 1100px; margin: 0 auto; }
 
-  // ดึงข้อมูลย้อนหลังสำหรับตารางและกราฟใน index.html (Node3_Noise)
-  if (action === "getHistory") {
-    var hSheet = ss.getSheetByName("Node3_Noise");
-    var limit = Math.min(parseInt((e && e.parameter && e.parameter.limit) || "20", 10) || 20, 200);
-    if (!hSheet) {
-      return ContentService.createTextOutput(JSON.stringify({ headers: [], rows: [], error: "Sheet not found" }))
-        .setMimeType(ContentService.MimeType.JSON);
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--card-border);
     }
-    var values = hSheet.getDataRange().getValues();
-    if (values.length <= 1) {
-      return ContentService.createTextOutput(JSON.stringify({ headers: values[0] || [], rows: [] }))
-        .setMimeType(ContentService.MimeType.JSON);
+    header h1 { font-size: 1.4rem; color: #10b981; display: flex; align-items: center; gap: 8px; }
+    .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+    .status-badge {
+      padding: 6px 12px; border-radius: 999px; font-size: 0.85rem; font-weight: 600;
+      background: #334155; color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
     }
-    var headers = values[0];
-    var dataRows = values.slice(1).slice(-limit).reverse(); // เอารายการล่าสุดไว้บนสุด
-    return ContentService.createTextOutput(JSON.stringify({ headers: headers, rows: dataRows }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
+    .status-badge.online { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid #10b981; }
+    .status-badge.retained { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; }
+    .status-badge.offline { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+    .sound-btn, .ctrl-btn {
+      padding: 6px 12px; border-radius: 8px; font-size: 0.82rem; font-weight: 600;
+      border: 1px solid #475569; background: #1e293b; color: #e2e8f0; cursor: pointer;
+    }
+    .sound-btn { border-radius: 999px; }
+    .sound-btn.active { border-color: #10b981; color: #34d399; background: rgba(16, 185, 129, 0.12); }
+    .ctrl-btn:hover { background: #334155; }
+    .ctrl-btn.primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+    .ctrl-btn.primary:hover { background: #0369a1; }
+    .ctrl-btn.active-tab { background: #059669; border-color: #10b981; color: #fff; }
+
+    .alert-banner {
+      display: none; background: rgba(239, 68, 68, 0.18); border: 1px solid #ef4444;
+      color: #fecaca; padding: 10px 16px; border-radius: 10px; margin-bottom: 14px;
+      font-weight: 700; font-size: 0.92rem; animation: pulseBorder 1.2s infinite;
+    }
+    .alert-banner.show { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    @keyframes pulseBorder {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.4); }
+      50% { box-shadow: 0 0 12px 2px rgba(239, 68, 68, 0.55); }
+    }
+
+    .sys-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px;
+      margin-bottom: 18px;
+    }
+    .sys-item {
+      background: var(--card); border: 1px solid var(--card-border); border-radius: 10px;
+      padding: 10px 14px; font-size: 0.85rem;
+    }
+    .sys-item .lbl { color: var(--muted); font-size: 0.75rem; margin-bottom: 2px; }
+    .sys-item .val { font-weight: 600; color: var(--accent); font-family: monospace; font-size: 0.95rem; }
+    .sys-item a { color: var(--accent); text-decoration: none; }
+    .sys-item a:hover { text-decoration: underline; }
+
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px;
+      margin-bottom: 20px;
+    }
+    .sensor-card {
+      background: var(--card); border: 1px solid var(--card-border); border-radius: 14px;
+      padding: 18px; transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    .sensor-card.ok { border-top: 4px solid var(--ok); }
+    .sensor-card.warn { border-top: 4px solid var(--warn); }
+    .sensor-card.danger { border-top: 4px solid var(--danger); }
+    .sensor-card.alarm {
+      border-top: 4px solid var(--danger);
+      border-color: var(--danger);
+      animation: pulseBorder 1.2s infinite;
+    }
+    .sensor-card.err { border-top: 4px solid #64748b; }
+
+    .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .ch-name { font-size: 1.05rem; font-weight: 700; }
+    .id-tag { font-size: 0.75rem; background: #0f172a; color: var(--muted); padding: 3px 8px; border-radius: 6px; font-family: monospace; }
+
+    .reading { font-size: 2.8rem; font-weight: 800; margin: 8px 0 4px 0; font-family: monospace; letter-spacing: -1px; }
+    .reading span { font-size: 1.1rem; font-weight: 500; color: var(--muted); margin-left: 4px; }
+    .reading.ok { color: #34d399; }
+    .reading.warn { color: #fbbf24; }
+    .reading.danger { color: #f87171; }
+    .reading.err { color: #64748b; }
+
+    .streak-tag { font-size: 0.76rem; color: #fbbf24; min-height: 16px; font-weight: 600; }
+    .streak-tag.alarm { color: #f87171; }
+
+    .offset-row {
+      display: flex; align-items: center; gap: 8px; margin-top: 10px;
+      padding-top: 12px; border-top: 1px solid var(--card-border); font-size: 0.85rem; color: var(--muted);
+    }
+    .offset-row input {
+      width: 72px; padding: 5px 8px; border-radius: 6px; border: 1px solid #475569;
+      background: #0f172a; color: #fff; font-family: monospace; text-align: center;
+    }
+    .offset-row button {
+      padding: 5px 10px; border: none; border-radius: 6px; background: #0284c7; color: #fff;
+      cursor: pointer; font-weight: 600; font-size: 0.8rem; margin-left: auto;
+    }
+    .offset-row button:hover { background: #0369a1; }
+
+    .chart-card, .history-card {
+      background: var(--card); border: 1px solid var(--card-border); border-radius: 14px;
+      padding: 16px; margin-bottom: 18px;
+    }
+    .section-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; margin-bottom: 12px;
+    }
+    .section-head h2 { font-size: 1rem; color: #cbd5e1; }
+    .history-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .history-controls select {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid #475569;
+      background: #0f172a; color: #f8fafc; font-size: 0.82rem;
+    }
+    .chart-wrap { position: relative; height: 280px; width: 100%; }
+
+    .table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; border: 1px solid var(--card-border); border-radius: 8px; margin-top: 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; text-align: center; }
+    thead th {
+      position: sticky; top: 0; background: #0f172a; color: #38bdf8;
+      padding: 9px 10px; border-bottom: 1px solid var(--card-border); white-space: nowrap;
+    }
+    tbody td { padding: 8px 10px; border-bottom: 1px solid #263244; white-space: nowrap; font-family: monospace; }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.08); }
+    .td-ok { color: #34d399; }
+    .td-warn { color: #fbbf24; font-weight: 700; }
+    .td-danger { color: #f87171; font-weight: 700; }
+    .td-err { color: #64748b; }
+    .history-msg { padding: 18px; text-align: center; color: var(--muted); font-size: 0.85rem; }
+
+    footer { text-align: center; font-size: 0.78rem; color: var(--muted); margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>🔊 SCG Cement — NODE 3 Noise Monitor</h1>
+      <div class="header-actions">
+        <button id="soundToggle" class="sound-btn" onclick="toggleSound()">🔇 เสียงเตือน: ปิด</button>
+        <div id="connStatus" class="status-badge"><span class="dot"></span> กำลังเชื่อมต่อ MQTT...</div>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert-banner">
+      <span id="alertText">🚨 แจ้งเตือน: ระดับเสียงเกิน 85 dBA ต่อเนื่อง 3 รอบ</span>
+      <button class="sound-btn" onclick="dismissAlert()">ปิดแถบเตือน</button>
+    </div>
+
+    <div class="sys-bar">
+      <div class="sys-item">
+        <div class="lbl">อัปเดตล่าสุด</div>
+        <div class="val" id="lastUpdate">--:--:--</div>
+      </div>
+      <div class="sys-item">
+        <div class="lbl">IP Address / Web OTA</div>
+        <div class="val"><a id="ipLink" href="http://cm-iot-node3.local" target="_blank">รอข้อมูล...</a></div>
+      </div>
+      <div class="sys-item">
+        <div class="lbl">WiFi RSSI</div>
+        <div class="val" id="rssiVal">-- dBm</div>
+      </div>
+      <div class="sys-item">
+        <div class="lbl">Uptime / Free Heap</div>
+        <div class="val" id="healthVal">-- min | -- B</div>
+      </div>
+    </div>
+
+    <div class="grid" id="sensorGrid"></div>
+
+    <div class="chart-card">
+      <div class="section-head">
+        <h2>📈 กราฟแนวโน้มระดับเสียง Real-time (dBA) — ล่าสุด 30 ค่า</h2>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="noiseChart"></canvas>
+      </div>
+    </div>
+
+    <!-- ส่วนกราฟและตารางข้อมูลย้อนหลังจาก Google Sheet -->
+    <div class="history-card">
+      <div class="section-head">
+        <h2>📋 ข้อมูลย้อนหลังจาก Google Sheet (Node3_Noise)</h2>
+        <div class="history-controls">
+          <button id="btnLine" class="ctrl-btn active-tab" onclick="setHistoryChartType('line')">📈 กราฟเส้น</button>
+          <button id="btnBar" class="ctrl-btn" onclick="setHistoryChartType('bar')">📊 กราฟแท่ง</button>
+          <select id="historyLimit" onchange="loadHistory()">
+            <option value="20">20 แถวล่าสุด</option>
+            <option value="50">50 แถวล่าสุด</option>
+            <option value="100">100 แถวล่าสุด</option>
+          </select>
+          <button class="ctrl-btn primary" onclick="loadHistory()">🔄 รีเฟรช</button>
+          <button class="ctrl-btn" onclick="exportHistoryCSV()">📥 Export CSV</button>
+        </div>
+      </div>
+
+      <div class="chart-wrap">
+        <canvas id="historyChart"></canvas>
+      </div>
+
+      <div class="table-wrap" id="historyWrap">
+        <div class="history-msg">กำลังโหลดข้อมูลย้อนหลัง...</div>
+      </div>
+    </div>
+
+    <footer>
+      Topic: <code>scg/cement/environment_monitoring/node3</code> | เกณฑ์สี: &lt; 80 dBA (ปกติ), 80–85 dBA (เฝ้าระวัง), &gt; 85 dBA (เกินมาตรฐาน / แจ้งเตือนเมื่อครบ 3 รอบติด)
+    </footer>
+  </div>
+
+  <script>
+    // ---------------- ตั้งค่า MQTT & Google Sheets ----------------
+    const MQTT_URL = 'wss://da20fee687434cce93e355ebceb7da00.s2.eu.hivemq.cloud:8884/mqtt';
+    const MQTT_USER = 'esp32_sensorMonitor';
+    const MQTT_PASS = 'Mcl195088';
+    const TOPIC_DATA = 'scg/cement/environment_monitoring/node3';
+    const TOPIC_CONFIG = 'scg/cement/environment_monitoring/config';
+    const GOOGLE_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbx5nFvsH4y6BzOYBkFRdx356ET_6FpBZ6u1wAa4v0U8_7cMpCChpUS-5ezgNiYugFty3A/exec';
+
+    const STALE_TIMEOUT_MS = 15000;
+    const ALARM_THRESHOLD = 85.0;
+    const ALARM_STREAK_LIMIT = 3;
+
+    // ---------------- Plugin วาดเส้นประสีแดง 85 dBA ----------------
+    const thresholdLinePlugin = {
+      id: 'thresholdLine',
+      afterDatasetsDraw(chart) {
+        const { ctx, chartArea: { left, right }, scales: { y } } = chart;
+        if (!y) return;
+        const yPos = y.getPixelForValue(ALARM_THRESHOLD);
+        if (yPos < y.top || yPos > y.bottom) return;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([6, 6]);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ef4444';
+        ctx.moveTo(left, yPos);
+        ctx.lineTo(right, yPos);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f87171';
+        ctx.font = 'bold 11px Segoe UI, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`เกณฑ์ ${ALARM_THRESHOLD} dBA`, right - 6, yPos - 4);
+        ctx.restore();
+      }
+    };
+
+    // ---------------- รายการเซนเซอร์ (n1-n5) ----------------
+    const SENSORS = [
+      { key: 'n1', offKey: 'off1', label: 'จุดที่ 1 (n1)', slaveId: 2,  color: '#10b981' },
+      { key: 'n2', offKey: 'off2', label: 'จุดที่ 2 (n2)', slaveId: 12, color: '#38bdf8' },
+      { key: 'n3', offKey: 'off3', label: 'จุดที่ 3 (n3)', slaveId: 22, color: '#f59e0b' },
+      { key: 'n4', offKey: 'off4', label: 'จุดที่ 4 (n4)', slaveId: 32, color: '#a855f7' },
+      { key: 'n5', offKey: 'off5', label: 'จุดที่ 5 (n5)', slaveId: 42, color: '#f43f5e' }
+    ];
+
+    const overStreak = {};
+    let soundEnabled = false;
+    let audioCtx = null;
+    let bannerDismissed = false;
+    let lastHistoryData = { headers: [], rows: [] };
+    let historyChartType = 'line';
+    let historyChart = null;
+
+    const grid = document.getElementById('sensorGrid');
+    SENSORS.forEach(s => {
+      overStreak[s.key] = 0;
+      const card = document.createElement('div');
+      card.className = 'sensor-card err';
+      card.id = `card_${s.key}`;
+      card.innerHTML = `
+        <div class="card-head">
+          <div class="ch-name">${s.label}</div>
+          <div class="id-tag">Slave ID ${s.slaveId}</div>
+        </div>
+        <div class="reading err" id="val_${s.key}">--.-<span>dBA</span></div>
+        <div class="streak-tag" id="streak_${s.key}"></div>
+        <div class="offset-row">
+          <span>Offset: <b id="cur_${s.offKey}" style="color:#e2e8f0;">0.0</b></span>
+          <input type="number" step="0.5" min="-30" max="30" id="inp_${s.offKey}" value="0">
+          <button onclick="sendOffset('${s.offKey}')">ปรับค่า</button>
+        </div>
+      `;
+      grid.appendChild(card);
+    });
+
+    // ---------------- กราฟ Real-time Chart.js ----------------
+    const MAX_POINTS = 30;
+    const ctx = document.getElementById('noiseChart').getContext('2d');
+    const noiseChart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: SENSORS.map(s => ({
+          label: s.label,
+          data: [],
+          borderColor: s.color,
+          backgroundColor: s.color + '22',
+          borderWidth: 2,
+          tension: 0.3,
+          pointRadius: 2
+        }))
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        scales: {
+          x: { ticks: { color: '#94a3b8' }, grid: { color: '#1e293b' } },
+          y: { suggestedMin: 40, suggestedMax: 95, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+        },
+        plugins: { legend: { labels: { color: '#e2e8f0' } } }
+      },
+      plugins: [thresholdLinePlugin]
+    });
+
+    function toggleSound() {
+      soundEnabled = !soundEnabled;
+      const btn = document.getElementById('soundToggle');
+      if (soundEnabled) {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        btn.classList.add('active');
+        btn.textContent = '🔊 เสียงเตือน: เปิด';
+        playBeep(1);
+      } else {
+        btn.classList.remove('active');
+        btn.textContent = '🔇 เสียงเตือน: ปิด';
+      }
+    }
+
+    function playBeep(times = 2) {
+      if (!soundEnabled || !audioCtx) return;
+      for (let i = 0; i < times; i++) {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 880;
+        gain.gain.value = 0.12;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        const start = audioCtx.currentTime + i * 0.25;
+        osc.start(start);
+        osc.stop(start + 0.15);
+      }
+    }
+
+    function dismissAlert() {
+      bannerDismissed = true;
+      document.getElementById('alertBanner').classList.remove('show');
+    }
+
+    function getLevelClass(val) {
+      if (val === null || val === undefined || isNaN(val) || val <= 0 || val < -50) return 'err';
+      if (val > ALARM_THRESHOLD) return 'danger';
+      if (val >= 80) return 'warn';
+      return 'ok';
+    }
+
+    // ---------------- Watchdog ป้องกันค่าเดิมค้าง ----------------
+    let lastLiveMsgTime = 0;
+    const statusEl = document.getElementById('connStatus');
+
+    setInterval(() => {
+      if (lastLiveMsgTime > 0 && Date.now() - lastLiveMsgTime > STALE_TIMEOUT_MS) {
+        statusEl.className = 'status-badge offline';
+        statusEl.innerHTML = '<span class="dot"></span> ข้อมูลค้าง (ขาดการติดต่อเกิน 15 วิ)';
+        SENSORS.forEach(s => {
+          document.getElementById(`card_${s.key}`).className = 'sensor-card err';
+          document.getElementById(`val_${s.key}`).className = 'reading err';
+        });
+      }
+    }, 3000);
+
+    // ---------------- เชื่อมต่อ MQTT ----------------
+    const client = mqtt.connect(MQTT_URL, {
+      username: MQTT_USER,
+      password: MQTT_PASS,
+      clientId: 'Web_Node3_' + Math.random().toString(16).slice(2, 10),
+      reconnectPeriod: 3000
+    });
+
+    client.on('connect', () => {
+      statusEl.className = 'status-badge online';
+      statusEl.innerHTML = '<span class="dot"></span> เชื่อมต่อ MQTT สำเร็จ';
+      client.subscribe(TOPIC_DATA);
+    });
+
+    client.on('reconnect', () => {
+      statusEl.className = 'status-badge';
+      statusEl.innerHTML = '<span class="dot"></span> กำลังเชื่อมต่อใหม่...';
+    });
+
+    client.on('error', () => {
+      statusEl.className = 'status-badge offline';
+      statusEl.innerHTML = '<span class="dot"></span> เชื่อมต่อผิดพลาด';
+    });
+
+    client.on('offline', () => {
+      statusEl.className = 'status-badge offline';
+      statusEl.innerHTML = '<span class="dot"></span> ออฟไลน์';
+    });
+
+    client.on('message', (topic, message, packet) => {
+      if (topic !== TOPIC_DATA) return;
+      let data;
+      try { data = JSON.parse(message.toString()); } catch (e) { return; }
+
+      const isRetained = Boolean(packet && packet.retain);
+      const now = new Date();
+      const timeStr = now.toLocaleTimeString('th-TH', { hour12: false });
+
+      if (isRetained) {
+        statusEl.className = 'status-badge retained';
+        statusEl.innerHTML = '<span class="dot"></span> ค่าค้างล่าสุด (รอข้อมูลสด...)';
+        document.getElementById('lastUpdate').textContent = 'ข้อมูลเก่า (Retained)';
+      } else {
+        lastLiveMsgTime = Date.now();
+        statusEl.className = 'status-badge online';
+        statusEl.innerHTML = '<span class="dot"></span> เชื่อมต่อ MQTT สด';
+        document.getElementById('lastUpdate').textContent = timeStr;
+      }
+
+      if (data.ip_node3) {
+        const ipLink = document.getElementById('ipLink');
+        ipLink.textContent = data.ip_node3;
+        ipLink.href = `http://${data.ip_node3}`;
+      }
+      if (data.rssi_node3 !== undefined) {
+        document.getElementById('rssiVal').textContent = `${data.rssi_node3} dBm`;
+      }
+      if (data.uptime_min !== undefined || data.free_heap !== undefined) {
+        const up = data.uptime_min ?? '--';
+        const hp = data.free_heap ?? '--';
+        document.getElementById('healthVal').textContent = `${up} min | ${hp} B`;
+      }
+
+      const alarmNodes = [];
+
+      if (!isRetained) {
+        noiseChart.data.labels.push(timeStr);
+        if (noiseChart.data.labels.length > MAX_POINTS) noiseChart.data.labels.shift();
+      }
+
+      SENSORS.forEach((s, idx) => {
+        const val = data[s.key];
+        const off = data[s.offKey];
+        const cardEl = document.getElementById(`card_${s.key}`);
+        const valEl = document.getElementById(`val_${s.key}`);
+        const streakEl = document.getElementById(`streak_${s.key}`);
+        const cls = getLevelClass(val);
+
+        let isAlarm = false;
+        if (!isRetained) {
+          if (cls === 'danger') {
+            overStreak[s.key]++;
+            if (overStreak[s.key] >= ALARM_STREAK_LIMIT) {
+              isAlarm = true;
+              alarmNodes.push(`${s.label}: ${Number(val).toFixed(1)} dBA`);
+              streakEl.className = 'streak-tag alarm';
+              streakEl.textContent = `🚨 เกิน 85 dBA ต่อเนื่อง ${overStreak[s.key]} รอบ!`;
+            } else {
+              streakEl.className = 'streak-tag';
+              streakEl.textContent = `⚠️ เกิน 85 dBA (${overStreak[s.key]}/${ALARM_STREAK_LIMIT} รอบ)`;
+            }
+          } else {
+            overStreak[s.key] = 0;
+            streakEl.className = 'streak-tag';
+            streakEl.textContent = '';
+          }
+        } else {
+          streakEl.className = 'streak-tag';
+          streakEl.textContent = 'ข้อมูลเก่า (Retained)';
+        }
+
+        cardEl.className = `sensor-card ${isAlarm ? 'alarm' : (isRetained ? 'err' : cls)}`;
+        valEl.className = `reading ${isRetained ? 'err' : cls}`;
+        valEl.innerHTML = (cls === 'err')
+          ? `ERR<span>dBA</span>`
+          : `${Number(val).toFixed(1)}<span>dBA</span>`;
+
+        if (off !== undefined) {
+          document.getElementById(`cur_${s.offKey}`).textContent = Number(off).toFixed(1);
+          const inp = document.getElementById(`inp_${s.offKey}`);
+          if (document.activeElement !== inp) inp.value = Number(off).toFixed(1);
+        }
+
+        if (!isRetained) {
+          noiseChart.data.datasets[idx].data.push(cls === 'err' ? null : Number(val));
+          if (noiseChart.data.datasets[idx].data.length > MAX_POINTS) {
+            noiseChart.data.datasets[idx].data.shift();
+          }
+        }
+      });
+
+      if (!isRetained) {
+        noiseChart.update();
+        const banner = document.getElementById('alertBanner');
+        const alertText = document.getElementById('alertText');
+        if (alarmNodes.length > 0) {
+          if (!bannerDismissed) {
+            alertText.textContent = `🚨 เสียงเกิน 85 dBA ต่อเนื่อง 3 รอบ: ${alarmNodes.join(' | ')}`;
+            banner.classList.add('show');
+          }
+          playBeep(2);
+        } else {
+          bannerDismissed = false;
+          banner.classList.remove('show');
+        }
+      }
+    });
+
+    function sendOffset(offKey) {
+      const val = parseFloat(document.getElementById(`inp_${offKey}`).value);
+      if (isNaN(val) || val < -30 || val > 30) {
+        alert('กรุณาใส่ค่า Offset ระหว่าง -30 ถึง +30 dBA');
+        return;
+      }
+      const payload = {};
+      payload[offKey] = val;
+      client.publish(TOPIC_CONFIG, JSON.stringify(payload), { qos: 1, retain: false });
+      document.getElementById(`cur_${offKey}`).textContent = val.toFixed(1);
+    }
+
+    // ---------------- กราฟและตารางข้อมูลย้อนหลังจาก Google Sheet ----------------
+    function setHistoryChartType(type) {
+      historyChartType = type;
+      document.getElementById('btnLine').classList.toggle('active-tab', type === 'line');
+      document.getElementById('btnBar').classList.toggle('active-tab', type === 'bar');
+      renderHistoryChart();
+    }
+
+    function renderHistoryChart() {
+      const { headers, rows } = lastHistoryData;
+      if (!headers.length || !rows.length) return;
+
+      const chronological = [...rows].reverse();
+      const timeIdx = headers.findIndex(h => /time|date|stamp|เวลา/i.test(String(h)));
+      const labelIdx = timeIdx >= 0 ? timeIdx : 0;
+
+      const labels = chronological.map(row => {
+        const raw = row[labelIdx];
+        if (typeof raw === 'string' && raw.includes('T') && raw.endsWith('Z')) {
+          const d = new Date(raw);
+          if (!isNaN(d.getTime())) {
+            return d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false });
+          }
+        }
+        return String(raw ?? '');
+      });
+
+      const datasets = SENSORS.map(s => {
+        const colIdx = headers.findIndex(h => String(h).trim().toLowerCase() === s.key.toLowerCase());
+        const dataPoints = colIdx >= 0
+          ? chronological.map(r => {
+              const v = parseFloat(r[colIdx]);
+              return (!isNaN(v) && v > 0) ? v : null;
+            })
+          : [];
+        return {
+          label: s.label,
+          data: dataPoints,
+          borderColor: s.color,
+          backgroundColor: historyChartType === 'bar' ? s.color + 'AA' : s.color + '22',
+          borderWidth: historyChartType === 'bar' ? 1 : 2,
+          tension: 0.3,
+          pointRadius: 2
+        };
+      }).filter(ds => ds.data.some(v => v !== null));
+
+      if (historyChart) historyChart.destroy();
+      const hCtx = document.getElementById('historyChart').getContext('2d');
+      historyChart = new Chart(hCtx, {
+        type: historyChartType,
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            x: { ticks: { color: '#94a3b8', maxRotation: 45 }, grid: { color: '#1e293b' } },
+            y: { suggestedMin: 40, suggestedMax: 95, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+          },
+          plugins: {
+            legend: { labels: { color: '#e2e8f0' } }
+          }
+        },
+        plugins: [thresholdLinePlugin]
+      });
+    }
+
+    function formatCellValue(val, headerName) {
+      if (val === null || val === undefined || val === '') return { text: '-', cls: 'td-err' };
+      const str = String(val);
+      if (typeof val === 'string' && str.includes('T') && str.endsWith('Z')) {
+        const d = new Date(str);
+        if (!isNaN(d.getTime())) return { text: d.toLocaleString('th-TH', { hour12: false }), cls: '' };
+      }
+      const num = parseFloat(val);
+      if (!isNaN(num) && /N\d+/i.test(String(headerName || ''))) {
+        if (num <= -50 || num <= 0) return { text: 'ERR', cls: 'td-err' };
+        const cls = num > ALARM_THRESHOLD ? 'td-danger' : (num >= 80 ? 'td-warn' : 'td-ok');
+        return { text: num.toFixed(1), cls };
+      }
+      return { text: str, cls: '' };
+    }
+
+    async function loadHistory() {
+      const limit = document.getElementById('historyLimit').value;
+      const wrap = document.getElementById('historyWrap');
+      wrap.innerHTML = '<div class="history-msg">⏳ กำลังดึงข้อมูลจาก Google Sheet...</div>';
+      try {
+        const res = await fetch(`${GOOGLE_SCRIPT_URL}?action=getHistory&limit=${limit}`);
+        const json = await res.json();
+        if (!json.rows || json.rows.length === 0) {
+          wrap.innerHTML = '<div class="history-msg">ยังไม่มีข้อมูลย้อนหลังใน Google Sheet (หรือยังไม่ได้เพิ่ม action=getHistory ใน Apps Script)</div>';
+          return;
+        }
+        lastHistoryData = { headers: json.headers || [], rows: json.rows };
+        renderHistoryChart();
+
+        let html = '<table><thead><tr>';
+        lastHistoryData.headers.forEach(h => { html += `<th>${h}</th>`; });
+        html += '</tr></thead><tbody>';
+        lastHistoryData.rows.forEach(row => {
+          html += '<tr>';
+          row.forEach((cell, i) => {
+            const formatted = formatCellValue(cell, lastHistoryData.headers[i]);
+            html += `<td class="${formatted.cls}">${formatted.text}</td>`;
+          });
+          html += '</tr>';
+        });
+        html += '</tbody></table>';
+        wrap.innerHTML = html;
+      } catch (err) {
+        wrap.innerHTML = '<div class="history-msg">❌ ดึงข้อมูลไม่สำเร็จ (ตรวจสอบสิทธิ์การเข้าถึง Web App เป็น Anyone และมี action=getHistory)</div>';
+      }
+    }
+
+    function exportHistoryCSV() {
+      if (!lastHistoryData.rows.length) {
+        alert('ยังไม่มีข้อมูลสำหรับ Export');
+        return;
+      }
+      const lines = [lastHistoryData.headers.join(',')];
+      lastHistoryData.rows.forEach(row => {
+        lines.push(row.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','));
+      });
+      const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `NODE3_Noise_History_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    loadHistory();
+  </script>
+</body>
+</html>
