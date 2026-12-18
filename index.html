@@ -572,7 +572,7 @@
       });
 
       const datasets = SENSORS.map(s => {
-        const colIdx = headers.findIndex(h => String(h).trim().toLowerCase() === s.key.toLowerCase());
+  const colIdx = headers.findIndex(h => new RegExp('^' + s.key + '(\\s|\\(|$)', 'i').test(String(h).trim()));
         const dataPoints = colIdx >= 0
           ? chronological.map(r => {
               const v = parseFloat(r[colIdx]);
